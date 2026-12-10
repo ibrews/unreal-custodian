@@ -10,16 +10,22 @@ though it is slower and consumes space until the bin is emptied.
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import re
 import shutil
 import subprocess
 import sys
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
+from urllib.parse import quote_from_bytes
+
+from . import discovery, policy
+from .sizing import EngineReport, ProjectReport, TargetSize
 
 
-class DeletionRefused(RuntimeError):
+class DeletionRefused(OSError):
     """Raised when it is not safe to proceed."""
 
 
@@ -48,36 +54,43 @@ def _trash_name_candidates(trash_dir: Path, path: Path):
         n += 1
 
 
-def _move_into_trash(path: Path, trash_dir: Path) -> Path:
-    """Move `path` into `trash_dir` under a name nothing else already holds.
-
-    Checking `exists()` first skips the obviously-taken names cheaply; still
-    catching `shutil.Error` around the actual move covers the rest (another
-    item claiming the same name between the check and this call -- sequential
-    within one run, but the check-then-act gap is real) without depending on
-    exactly reproducing shutil's error-message wording as the sole guard.
-    """
+def _move_into_trash(path: Path, trash_dir: Path, parent_fd: int | None = None) -> Path:
+    """Claim the name without ever moving into an existing directory."""
     for dest in _trash_name_candidates(trash_dir, path):
-        if dest.exists():
+        if os.name == "nt":
+            # Windows rename already refuses to replace an existing destination.
+            try:
+                path.rename(dest)
+            except FileExistsError:
+                continue
+            return dest
+        try:
+            dest.mkdir()
+        except FileExistsError:
             continue
         try:
-            shutil.move(str(path), str(dest))
-            return dest
-        except shutil.Error:
-            continue  # taken since the check above; try the next candidate
+            os.rename(path if parent_fd is None else path.name, dest, src_dir_fd=parent_fd)
+        except OSError:
+            dest.rmdir()
+            raise
+        return dest
 
 
-def _trash_macos(path: Path) -> None:
+def _trash_macos(path: Path, parent_fd: int | None = None) -> None:
     trash = Path.home() / ".Trash"
     trash.mkdir(exist_ok=True)
     try:
-        _move_into_trash(path, trash)
+        _move_into_trash(path, trash, parent_fd)
     except OSError as exc:
         # Cross-volume moves into ~/.Trash fail; Finder handles those itself.
-        if exc.errno != 18:  # EXDEV
+        if exc.errno != errno.EXDEV:
             raise
-        script = f'tell application "Finder" to delete POSIX file "{path}"'
-        subprocess.run(["osascript", "-e", script], check=True, capture_output=True)
+        script = ('on run argv\nset targetFile to POSIX file (item 1 of argv)\n'
+                  'tell application "Finder" to delete targetFile\nend run')
+        proc = subprocess.run(["osascript", "-", str(path.absolute())], input=script,
+                              text=True, capture_output=True)
+        if proc.returncode:
+            raise OSError(proc.stderr.strip() or "Finder could not move the item to Trash")
 
 
 def _trash_windows(path: Path) -> None:
@@ -95,7 +108,7 @@ def _trash_windows(path: Path) -> None:
             ("wFunc", ctypes.c_uint),
             ("pFrom", ctypes.c_wchar_p),
             ("pTo", ctypes.c_wchar_p),
-            ("fFlags", ctypes.c_uint),
+            ("fFlags", ctypes.c_ushort),
             ("fAnyOperationsAborted", ctypes.c_int),
             ("hNameMappings", ctypes.c_void_p),
             ("lpszProgressTitle", ctypes.c_wchar_p),
@@ -104,7 +117,7 @@ def _trash_windows(path: Path) -> None:
     op = SHFILEOPSTRUCTW(
         hwnd=None,
         wFunc=FO_DELETE,
-        pFrom=str(path.resolve()) + "\0\0",
+        pFrom=str(path.absolute()) + "\0\0",
         pTo=None,
         fFlags=FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
         fAnyOperationsAborted=0,
@@ -112,11 +125,13 @@ def _trash_windows(path: Path) -> None:
         lpszProgressTitle=None,
     )
     result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if op.fAnyOperationsAborted:
+        raise OSError(f"Recycle Bin operation was aborted for {path}")
     if result != 0:
         raise OSError(f"SHFileOperationW failed with code {result} for {path}")
 
 
-def _trash_linux(path: Path) -> None:
+def _trash_linux(path: Path, parent_fd: int | None = None) -> None:
     trash = Path(
         os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")
     ) / "Trash"
@@ -128,28 +143,43 @@ def _trash_linux(path: Path) -> None:
     # guarantee as before), but pick it the same collision-proof way as macOS
     # -- see _trash_name_candidates.
     for dest in _trash_name_candidates(files, path):
-        if dest.exists() or (info / f"{dest.name}.trashinfo").exists():
+        if os.path.lexists(dest):
             continue
-        (info / f"{dest.name}.trashinfo").write_text(
-            "[Trash Info]\n"
-            f"Path={path.resolve()}\n"
-            f"DeletionDate={datetime.now():%Y-%m-%dT%H:%M:%S}\n",
-            encoding="utf-8",
-        )
-        shutil.move(str(path), str(dest))
+        receipt = info / f"{dest.name}.trashinfo"
+        try:
+            stream = receipt.open("x", encoding="utf-8")
+        except FileExistsError:
+            continue
+        try:
+            with stream:
+                stream.write(
+                    "[Trash Info]\n"
+                    f"Path={quote_from_bytes(os.fsencode(path.absolute()))}\n"
+                    f"DeletionDate={datetime.now():%Y-%m-%dT%H:%M:%S}\n"
+                )
+            try:
+                os.rename(path if parent_fd is None else path.name, dest, src_dir_fd=parent_fd)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # Linux exposes the open parent even if its pathname changes.
+                source = Path(f"/proc/self/fd/{parent_fd}") / path.name if parent_fd is not None else path
+                shutil.move(str(source), str(dest))
+        except OSError:
+            if not os.path.lexists(dest):
+                receipt.unlink()
+            raise
         return
 
 
-def send_to_trash(path: Path) -> None:
+def send_to_trash(path: Path, parent_fd: int | None = None) -> None:
     """Move `path` to the platform's recoverable bin."""
-    if not path.exists():
-        return
     if sys.platform == "darwin":
-        _trash_macos(path)
+        _trash_macos(path, parent_fd)
     elif os.name == "nt":
         _trash_windows(path)
     else:
-        _trash_linux(path)
+        _trash_linux(path, parent_fd)
 
 
 # The editor itself, not its helpers. UnrealEditorServices, UnrealTraceServer,
@@ -174,14 +204,17 @@ def _editor_processes() -> list[str] | None:
                 "powershell",
                 "-NoProfile",
                 "-Command",
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                "$ErrorActionPreference = 'Stop'; "
                 "Get-CimInstance Win32_Process | "
                 "ForEach-Object { $_.Name + '|' + $_.CommandLine }",
             ],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             errors="replace",
+            timeout=30,
         )
-        if proc.returncode != 0:
+        if proc.returncode != 0 or not proc.stdout.strip():
             return None
         rows = []
         for line in proc.stdout.splitlines():
@@ -219,27 +252,66 @@ def _editor_processes() -> list[str] | None:
 _QUERY_SYSTEM = object()
 
 
-def editor_is_running(project_root: Path, processes=_QUERY_SYSTEM) -> bool:
+def editor_is_running(project_root: Path, processes=_QUERY_SYSTEM, *,
+                      project_file: Path | None = None) -> bool:
     """True if an Unreal editor appears to have this project open.
 
     Deliberately conservative: when the process list cannot be read, this
     reports True so the caller declines to delete.
     """
+    # Some project workflows leave an explicit editor lock in Saved. A stale
+    # lock is safer to surface as a skip than to remove automatically.
+    try:
+        (project_root / "Saved" / "Editor.lock").lstat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    else:
+        return True
+
     if processes is _QUERY_SYSTEM:
-        processes = _editor_processes()
+        try:
+            processes = _editor_processes()
+        except (OSError, subprocess.SubprocessError):
+            return True
     if processes is None:
         return True
 
-    root = str(project_root.resolve()).lower()
-    uproject = f"{project_root.name.lower()}.uproject"
-    for cmdline in processes:
-        low = cmdline.lower()
-        if root in low or uproject in low:
+    try:
+        root = project_root.resolve()
+    except (OSError, RuntimeError):
+        return True
+    descriptors = [project_file]
+    if processes and project_file is not None:
+        # Multiple descriptors can share the same caches. An editor opened
+        # with just a sibling filename must block cleanup for all of them.
+        try:
+            descriptors.extend(p for p in root.iterdir()
+                               if p != project_file and p.suffix.casefold() == ".uproject")
+        except OSError:
             return True
-    return False
+    return any(_editor_matches(cmdline, root, descriptor)
+               for cmdline in processes for descriptor in descriptors)
 
 
-def delete_permanently(path: Path) -> None:
+def _editor_matches(cmdline: str, root: PurePath, project_file: PurePath | None) -> bool:
+    if not cmdline.strip():
+        return True  # known editor with unreadable arguments
+    root_text = root.as_posix().rstrip("/")
+    name = project_file.name if project_file else root.name + ".uproject"
+    if isinstance(root, PureWindowsPath):
+        cmdline = cmdline.replace("\\", "/")
+    if isinstance(root, PureWindowsPath) or sys.platform == "darwin":
+        cmdline, root_text, name = cmdline.casefold(), root_text.casefold(), name.casefold()
+    if project_file is not None and ".uproject" not in cmdline.casefold():
+        return True  # project chosen after launch, or opened by a short name
+    return root_text + "/" in cmdline or bool(re.search(
+        r"(?:^|[/\s\"'=])" + re.escape(name) + r"(?:$|[\s\"'])", cmdline
+    ))
+
+
+def delete_permanently(path: Path, parent_fd: int | None = None) -> None:
     """Remove `path` outright, with no way back.
 
     Trashing and permanent deletion are not interchangeable: on the same
@@ -247,16 +319,69 @@ def delete_permanently(path: Path) -> None:
     the bin is emptied. A user cleaning up because they are out of space needs
     this one -- but it is never the default.
     """
-    if not path.exists():
+    if parent_fd is not None and sys.version_info >= (3, 11):
+        shutil.rmtree(path.name, dir_fd=parent_fd)
+    else:
+        shutil.rmtree(path)
+
+
+@contextmanager
+def _target_parent(root: Path, path: Path):
+    """Anchor POSIX operations to the validated parent across directory renames."""
+    if os.name == "nt":
+        yield None
         return
-    shutil.rmtree(path, ignore_errors=False)
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    with ExitStack() as stack:
+        fd = os.open(root, flags)
+        stack.callback(os.close, fd)
+        for part in path.parent.relative_to(root).parts:
+            fd = os.open(part, flags, dir_fd=fd)
+            stack.callback(os.close, fd)
+        yield fd
 
 
-def reclaim(path: Path, dry_run: bool = True, permanent: bool = False) -> None:
+def reclaim(path: Path, dry_run: bool = True, permanent: bool = False, *,
+            root: Path | None = None, identity: tuple[int, int] | None = None) -> None:
     """Delete one resolved target. Callers must have passed it through policy first."""
     if dry_run:
         return
-    if permanent:
-        delete_permanently(path)
+    root = root if root is not None else path.parent
+    try:
+        policy._assert_deletable(root, path)
+    except ValueError as exc:
+        raise DeletionRefused(str(exc)) from exc
+    with _target_parent(root, path) as parent_fd:
+        current = (path.lstat() if parent_fd is None else
+                   os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False))
+        if policy.is_link_like(current) or (
+            identity is not None and (current.st_dev, current.st_ino) != identity
+        ):
+            raise DeletionRefused(f"target changed since scan: {path}")
+        if permanent:
+            delete_permanently(path, parent_fd)
+        else:
+            send_to_trash(path, parent_fd)
+
+
+def reclaim_target(report: ProjectReport | EngineReport, size: TargetSize,
+                   *, dry_run: bool, permanent: bool) -> None:
+    """Honor policy changes made between the scan and an actual cleanup."""
+    if dry_run:
+        return
+    if isinstance(report, ProjectReport):
+        root = report.project.root
+        try:
+            current = policy.load_policy(root, report.base_policy)
+        except ValueError as exc:
+            raise DeletionRefused(str(exc)) from exc
+        if (size.target.key in ("binaries", "plugin_binaries")
+                and current.keep_binaries_for_cpp and report.project.is_cpp):
+            raise DeletionRefused(f"keeping C++ binaries: {root}")
+        if not current.enabled or current != report.policy:
+            raise DeletionRefused(f"project policy changed; rescan {root}")
     else:
-        send_to_trash(path)
+        root = report.engine.root
+        if size.target.source_builds_only and discovery._is_installed_build(root):
+            raise DeletionRefused(f"source build no longer confirmed: {root}")
+    reclaim(size.path, False, permanent, root=root, identity=size.identity)

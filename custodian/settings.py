@@ -62,17 +62,30 @@ class Settings:
         return replace(self, hide_everything_notice=True)
 
 
-def load_settings() -> Settings:
+def load_settings(*, strict: bool = False) -> Settings:
+    """Discovery fails closed on unreadable scope; the settings UI can still repair it."""
     path = settings_path()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        if not isinstance(data, dict):
+            raise ValueError("expected a settings object")
+        scan_all = data.get("scan_all_drives", True)
+        roots = data.get("included_roots", [])
+        if not isinstance(scan_all, bool) or not isinstance(roots, list) or not all(
+            isinstance(root, str) and root.strip() and "\0" not in root for root in roots
+        ):
+            raise ValueError("invalid search scope")
+        return Settings(
+            scan_all_drives=scan_all,
+            included_roots=tuple(roots),
+            hide_everything_notice=bool(data.get("hide_everything_notice", False)),
+        )
+    except FileNotFoundError:
         return Settings()
-    return Settings(
-        scan_all_drives=bool(data.get("scan_all_drives", True)),
-        included_roots=tuple(data.get("included_roots", ())),
-        hide_everything_notice=bool(data.get("hide_everything_notice", False)),
-    )
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"could not read discovery settings {path}: {exc}") from exc
+        return Settings()
 
 
 def save_settings(settings: Settings) -> None:

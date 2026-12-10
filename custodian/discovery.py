@@ -11,12 +11,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import settings as settings_mod
+from .policy import is_link_like
 
 # Shared by the CLI's startup warning and the GUI's dismissible notice --
 # one URL, not two copies that can drift apart.
@@ -42,6 +44,8 @@ _PRUNE_DIRS = {
     "AppData",
     "Library",  # macOS: caches, containers, no .uproject worth finding
 }
+
+_PRUNE_FOLDED = {name.casefold() for name in _PRUNE_DIRS}
 
 # Path *components* (not substrings) that mark a project as engine-supplied
 # rather than user-authored. Matching components rather than substrings matters:
@@ -89,7 +93,12 @@ class Project:
     @property
     def is_cpp(self) -> bool:
         """C++ projects pay a much larger rebuild cost when Binaries are removed."""
-        return (self.root / "Source").is_dir()
+        try:
+            return stat.S_ISDIR((self.root / "Source").stat().st_mode)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # preserve binaries if the source tree cannot be inspected
 
 
 def _run(cmd: list[str], **kw) -> str:
@@ -122,7 +131,7 @@ def _env_scan_roots(var_name: str) -> list[str] | None:
     deliberately independent -- see _project_scan_roots/_engine_scan_roots.
     """
     value = os.environ.get(var_name)
-    return [value] if value else None
+    return [os.path.expanduser(value)] if value else None
 
 
 def _project_scan_roots() -> list[str] | None:
@@ -138,7 +147,7 @@ def _project_scan_roots() -> list[str] | None:
     env = _env_scan_roots("CUSTODIAN_PROJECT_SCAN_ROOT")
     if env is not None:
         return env
-    resolved = settings_mod.load_settings().resolved_roots()
+    resolved = settings_mod.load_settings(strict=True).resolved_roots()
     return [str(r) for r in resolved] if resolved is not None else None
 
 
@@ -153,7 +162,7 @@ def _engine_scan_roots() -> list[str] | None:
     env = _env_scan_roots("CUSTODIAN_ENGINE_SCAN_ROOT")
     if env is not None:
         return env
-    resolved = settings_mod.load_settings().resolved_roots()
+    resolved = settings_mod.load_settings(strict=True).resolved_roots()
     return [str(r) for r in resolved] if resolved is not None else None
 
 
@@ -201,18 +210,25 @@ def _walk_search(roots: list[Path], filename_suffix: str) -> list[Path]:
     """Fallback: prune-heavy, depth-capped filesystem walk."""
     hits: list[Path] = []
     for root in roots:
-        if not root.is_dir():
-            continue
         base_depth = len(root.parts)
         for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _: None):
             if len(Path(dirpath).parts) - base_depth >= _MAX_WALK_DEPTH:
                 dirnames[:] = []
-                continue
-            dirnames[:] = [
-                d for d in dirnames if d not in _PRUNE_DIRS and not d.startswith("$")
-            ]
+            else:
+                children = []
+                for name in dirnames:
+                    if name.casefold() in _PRUNE_FOLDED or name.startswith("$"):
+                        continue
+                    try:
+                        if not is_link_like((Path(dirpath) / name).lstat()):
+                            children.append(name)
+                    except OSError:
+                        continue
+                dirnames[:] = children
             for fn in filenames:
-                if fn.endswith(filename_suffix):
+                match = (fn.casefold().endswith(filename_suffix.casefold())
+                         if filename_suffix.startswith(".") else fn == filename_suffix)
+                if match:
                     hits.append(Path(dirpath) / fn)
     return hits
 
@@ -269,7 +285,7 @@ def default_roots() -> list[Path]:
 def _launcher_manifests() -> list[Path]:
     """Where the Epic Games Launcher records what it installed."""
     if os.name == "nt":
-        return [Path("C:/ProgramData/Epic/UnrealEngineLauncher/LauncherInstalled.dat")]
+        return [Path(os.environ.get("PROGRAMDATA", "C:/ProgramData")) / "Epic/UnrealEngineLauncher/LauncherInstalled.dat"]
     return [
         Path("/Users/Shared/Epic/UnrealEngineLauncher/LauncherInstalled.dat"),
         Path.home()
@@ -289,9 +305,14 @@ def _launcher_engine_roots() -> list[Path]:
             data = json.loads(manifest.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        for entry in data.get("InstallationList", []):
+        entries = data.get("InstallationList") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
             location = entry.get("InstallLocation")
-            if location:
+            if isinstance(location, str) and location and "\0" not in location:
                 roots.append(Path(location))
     return roots
 
@@ -302,16 +323,20 @@ def _engine_from_root(engine_root: Path) -> EngineInstall | None:
         data = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if not isinstance(data, dict):
+        return None
     version = ".".join(
         str(data.get(k, 0)) for k in ("MajorVersion", "MinorVersion", "PatchVersion")
     )
-    if not _is_engine_install(engine_root):
+    try:
+        if not _is_engine_install(engine_root):
+            return None
+        return EngineInstall(
+            root=engine_root.resolve(), version=version,
+            installed_build=_is_installed_build(engine_root),
+        )
+    except (OSError, RuntimeError):
         return None
-    return EngineInstall(
-        root=engine_root,
-        version=version,
-        installed_build=_is_installed_build(engine_root),
-    )
 
 
 def _is_engine_install(engine_root: Path) -> bool:
@@ -334,11 +359,19 @@ def _is_installed_build(engine_root: Path) -> bool:
     marker is treated as installed.
     """
     build = engine_root / "Engine" / "Build"
-    if (build / "InstalledBuild.txt").is_file():
+    try:
+        if is_link_like(build.parent.lstat()) or is_link_like(build.lstat()):
+            return True
+        try:
+            (build / "InstalledBuild.txt").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return True
+        marker = (build / "SourceDistribution.txt").lstat()
+        return is_link_like(marker) or not stat.S_ISREG(marker.st_mode)
+    except OSError:
         return True
-    if (build / "SourceDistribution.txt").is_file():
-        return False
-    return True
 
 
 def find_engine_installs(roots: list[Path] | None = None) -> list[EngineInstall]:
@@ -370,33 +403,22 @@ def find_engine_installs(roots: list[Path] | None = None) -> list[EngineInstall]
     if engine_roots_restriction is not None:
         # Same defense in depth as find_projects(): don't trust that the
         # index actually honored the scope (es.exe's support is unverified).
-        bases = [Path(r).resolve() for r in engine_roots_restriction]
+        bases = _resolved_bases(engine_roots_restriction)
         found = [p for p in found if _is_within(p, bases)]
 
     found = [p for p in found if not _is_pruned_path(p)]
 
     for manifest in found:
         # .../<EngineRoot>/Engine/Build/Build.version
-        try:
-            if manifest.parent.name != "Build" or manifest.parent.parent.name != "Engine":
-                continue
-            engine_root = manifest.parent.parent.parent
-            data = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        if (manifest.name.casefold(), manifest.parent.name.casefold(),
+                manifest.parent.parent.name.casefold()) != ("build.version", "build", "engine"):
             continue
-        version = ".".join(
-            str(data.get(k, 0)) for k in ("MajorVersion", "MinorVersion", "PatchVersion")
-        )
-        if not _is_engine_install(engine_root):
+        engine_root = manifest.parent.parent.parent
+        if engine_roots_restriction is not None and not _is_within(engine_root, bases):
             continue
-        installs.setdefault(
-            engine_root,
-            EngineInstall(
-                root=engine_root,
-                version=version,
-                installed_build=_is_installed_build(engine_root),
-            ),
-        )
+        engine = _engine_from_root(engine_root)
+        if engine:
+            installs.setdefault(engine.root, engine)
 
     return sorted(installs.values(), key=lambda e: str(e.root))
 
@@ -404,7 +426,7 @@ def find_engine_installs(roots: list[Path] | None = None) -> list[EngineInstall]
 def _is_excluded(uproject: Path, engine_roots: list[Path]) -> bool:
     """Engine-bundled templates, samples, and anything inside an engine install."""
     parts_lower = {p.lower() for p in uproject.parts}
-    if parts_lower & _EXCLUDE_COMPONENTS:
+    if parts_lower & (_EXCLUDE_COMPONENTS | {"saved", "intermediate", "binaries", "deriveddatacache"}):
         return True
     for engine_root in engine_roots:
         try:
@@ -419,6 +441,8 @@ def _engine_association(uproject: Path) -> str:
     try:
         data = json.loads(uproject.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return "unknown"
+    if not isinstance(data, dict):
         return "unknown"
     return str(data.get("EngineAssociation") or "not specified")
 
@@ -439,7 +463,7 @@ def _is_pruned_path(path: Path) -> bool:
     whole scan (see _safe_is_file) rather than just skip the one path.
     """
     return any(
-        part.startswith("$") or part == "System Volume Information" for part in path.parts
+        part.startswith("$") or part.casefold() == "system volume information" for part in path.parts
     )
 
 
@@ -459,10 +483,20 @@ def _safe_is_file(path: Path) -> bool:
         return False
 
 
+def _resolved_bases(roots: list[str]) -> list[Path]:
+    bases = []
+    for root in roots:
+        try:
+            bases.append(Path(root).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return bases
+
+
 def _is_within(path: Path, bases: list[Path]) -> bool:
     try:
         resolved = path.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return False
     for base in bases:
         try:
@@ -496,19 +530,26 @@ def find_projects(
         # here from the index path may not actually be scoped at all. A
         # restriction has to be airtight regardless of which discovery path
         # produced `found`, not contingent on every path honoring it.
-        bases = [Path(r).resolve() for r in roots_restriction]
+        bases = _resolved_bases(roots_restriction)
         found = [p for p in found if _is_within(p, bases)]
 
     found = [p for p in found if not _is_pruned_path(p)]
 
     # Deduplicate by resolved path. A path returned twice by the index is one
     # project, not zero -- last write wins.
-    projects: dict[str, Project] = {}
+    projects: dict[Path, Project] = {}
     for uproject in found:
-        if not _safe_is_file(uproject) or _is_excluded(uproject, engine_roots):
+        if uproject.suffix.casefold() != ".uproject" or not _safe_is_file(uproject):
             continue
-        key = str(uproject.resolve()).lower()
-        projects[key] = Project(
+        try:
+            if is_link_like(uproject.lstat()):
+                continue
+            uproject = uproject.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if _is_pruned_path(uproject) or _is_excluded(uproject, engine_roots):
+            continue
+        projects[uproject] = Project(
             uproject=uproject, engine_association=_engine_association(uproject)
         )
 

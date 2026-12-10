@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .policy import is_link_like
 
 # ProjectName-backup-2026.08.07-11.28.43.log
 _LOG_STAMP = re.compile(
@@ -59,10 +62,20 @@ class Freshness:
 def _newest_mtime(root: Path) -> float | None:
     newest: float | None = None
     for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _: None):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        children = []
+        for name in dirnames:
+            try:
+                if not name.startswith(".") and not is_link_like((Path(dirpath) / name).lstat()):
+                    children.append(name)
+            except OSError:
+                continue
+        dirnames[:] = children
         for name in filenames:
             try:
-                mtime = os.stat(os.path.join(dirpath, name)).st_mtime
+                st = os.lstat(os.path.join(dirpath, name))
+                if is_link_like(st) or not stat.S_ISREG(st.st_mode):
+                    continue
+                mtime = st.st_mtime
             except OSError:
                 continue
             if newest is None or mtime > newest:
@@ -76,6 +89,8 @@ def _newest_log_session(saved_logs: Path) -> float | None:
     """Newest timestamp encoded in a rotated log *filename*."""
     newest: float | None = None
     try:
+        if is_link_like(saved_logs.parent.lstat()) or is_link_like(saved_logs.lstat()):
+            return None
         entries = list(saved_logs.iterdir())
     except OSError:
         return None
@@ -84,10 +99,13 @@ def _newest_log_session(saved_logs: Path) -> float | None:
         if not match:
             continue
         try:
+            meta = entry.lstat()
+            if is_link_like(meta) or not stat.S_ISREG(meta.st_mode):
+                continue
             stamp = datetime(
                 *(int(g) for g in match.groups()), tzinfo=timezone.utc
             ).timestamp()
-        except ValueError:
+        except (ValueError, OSError):
             continue
         if newest is None or stamp > newest:
             newest = stamp
@@ -98,7 +116,11 @@ def measure(project_root: Path) -> Freshness:
     content_mtime: float | None = None
     for name in _SOURCE_DIRS:
         directory = project_root / name
-        if not directory.is_dir():
+        try:
+            st = directory.lstat()
+        except FileNotFoundError:
+            continue
+        if is_link_like(st) or not stat.S_ISDIR(st.st_mode):
             continue
         found = _newest_mtime(directory)
         if found is not None and (content_mtime is None or found > content_mtime):
