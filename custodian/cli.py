@@ -29,34 +29,34 @@ from .sizing import (
     human,
     scan_engine,
     scan_project,
+    total_reclaimable,
 )
 
 GB = 1024**3
 
 
 def _scan_all(
-    base_policy: policy_mod.Policy, quiet: bool, only: str | None = None
-) -> list[ProjectReport]:
+    base_policy: policy_mod.Policy, args: argparse.Namespace
+) -> tuple[list[ProjectReport], list[EngineReport]]:
+    quiet, only = args.quiet, args.only
     engines = find_engine_installs()
     projects = find_projects(engine_installs=engines)
 
     if only:
-        needle = only.lower()
-        projects = [
-            p for p in projects if needle in p.name.lower() or needle in str(p.root).lower()
-        ]
+        needle = os.path.normcase(only).casefold()
+
+        def matches(label: str, root: Path) -> bool:
+            return needle in label.casefold() or needle in os.path.normcase(str(root)).casefold()
+
+        projects = [p for p in projects if matches(p.name, p.root)]
+        engines = [e for e in engines if matches(e.label, e.root)]
 
     if not quiet and not index_available():
-        print(
-            "No file index available -- falling back to a filesystem walk, which is "
-            "much slower.\n"
-            + (
-                f"Install Everything ({EVERYTHING_DOWNLOAD_URL}) and put "
-                "es.exe on your PATH.\n"
-                if os.name == "nt"
-                else "Spotlight indexing appears to be off for this volume.\n"
-            )
-        )
+        print("No file index available -- falling back to a filesystem walk, which is much slower.")
+        if os.name == "nt":
+            print(f"Install Everything ({EVERYTHING_DOWNLOAD_URL}) and put es.exe on your PATH.")
+        elif sys.platform == "darwin":
+            print("Spotlight indexing appears to be off for this volume.")
 
     if not quiet:
         print(f"Found {len(engines)} engine install(s), {len(projects)} project(s).")
@@ -68,7 +68,7 @@ def _scan_all(
     with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
         reports = list(pool.map(lambda p: scan_project(p, base_policy), projects))
     reports.sort(key=lambda r: r.reclaimable_bytes, reverse=True)
-    return reports
+    return reports, [scan_engine(e, _engine_keys(args)) for e in engines]
 
 
 def _labels(reports: list[ProjectReport]) -> dict[int, str]:
@@ -179,24 +179,19 @@ def _print_engines(reports: list[EngineReport]) -> None:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    engines = find_engine_installs()
-    engine_reports = [scan_engine(e, _engine_keys(args)) for e in engines]
-
-    reports = _scan_all(policy_mod.DEFAULT_POLICY, args.quiet, args.only)
+    reports, engine_reports = _scan_all(policy_mod.DEFAULT_POLICY, args)
     _print_table(reports)
     if args.detail:
         _print_detail(reports)
     _print_engines(engine_reports)
 
-    total = sum(r.reclaimable_bytes for r in reports) + sum(
-        r.reclaimable_bytes for r in engine_reports
-    )
+    total = total_reclaimable([*reports, *engine_reports])
     free = free_bytes(Path.home())
     print()
     print(f"TOTAL RECLAIMABLE: {human(total)}")
     print(f"FREE ON THIS VOLUME: {human(free)}")
     print("\nNothing was deleted. `custodian clean` shows what a cleanup would remove.")
-    return 0
+    return int(any(r.error for r in reports))
 
 
 def cmd_roots(args: argparse.Namespace) -> int:
@@ -218,12 +213,13 @@ def cmd_roots(args: argparse.Namespace) -> int:
         if not args.set:
             print("Pass at least one path with --set, or use --all to search everywhere.")
             return 1
-        for raw in args.set:
+        resolved = [str(Path(raw).expanduser().resolve()) for raw in args.set]
+        for raw in resolved:
             if not Path(raw).is_dir():
                 print(f"Warning: {raw} does not exist or is not a directory (saved anyway --")
                 print("  a drive that's temporarily unmounted is still a valid setting).")
-        settings_mod.save_settings(current.with_included_roots(args.set))
-        print(f"Searching only: {', '.join(args.set)}")
+        settings_mod.save_settings(current.with_included_roots(resolved))
+        print(f"Searching only: {', '.join(resolved)}")
         return 0
 
     # No flag: just show the current setting.
@@ -271,85 +267,90 @@ def cmd_clean(args: argparse.Namespace) -> int:
     if args.min_free_gb is not None:
         base = base.with_overrides({"min_free_gb": args.min_free_gb})
 
-    reports = _scan_all(base, args.quiet, args.only)
+    reports, engine_reports = _scan_all(base, args)
+    errors = [report for report in reports if report.error]
+    for report in errors:
+        print(f"ERROR: {report.project.root}: {report.error}", file=sys.stderr)
 
-    engines = find_engine_installs()
-    engine_reports = [scan_engine(e, _engine_keys(args)) for e in engines]
-    if args.only:
-        needle = args.only.lower()
-        engine_reports = [
-            r for r in engine_reports
-            if needle in r.engine.label.lower() or needle in str(r.engine.root).lower()
-        ]
-
-    free = free_bytes(Path.home())
-    threshold = base.min_free_gb * GB
-
-    if threshold and free >= threshold and not args.ignore_pressure:
-        print(
-            f"\n{human(free)} free, at or above the {base.min_free_gb:g}G threshold. "
-            "Nothing to do.\n"
-            "Pass --ignore-pressure to reclaim on age alone."
-        )
-        return 0
-
+    for report in [*reports, *engine_reports]:
+        for path, reason in report.skipped:
+            print(f"  SKIP {path}: {reason}")
     eligible_projects = [r for r in reports if _is_eligible_to_clean(r, explicit=bool(args.only))]
     eligible_engines = [r for r in engine_reports if r.reclaimable_bytes > 0]
     eligible: list[ProjectReport | EngineReport] = [*eligible_projects, *eligible_engines]
     if not eligible:
         print("\nNothing is currently eligible for cleanup.")
-        return 0
+        return int(bool(errors))
 
     # Largest first, projects and engines in one pool: the barbell distribution
     # of Unreal caches means a couple of items usually account for most of the
     # reclaimable space, and a source-built engine is routinely the biggest
     # single item on the machine.
     eligible.sort(key=lambda r: r.reclaimable_bytes, reverse=True)
-    planned: list[ProjectReport | EngineReport] = []
-    projected = free
-    for report in eligible:
-        if threshold and projected >= threshold and not args.ignore_pressure:
-            break
-        planned.append(report)
-        projected += report.reclaimable_bytes
+    projected: dict[int, int] = {}
 
     verb = "Reclaiming" if args.apply else "Would reclaim"
     destination = (
         "PERMANENTLY (no undo)" if args.permanent else "to the Trash / Recycle Bin"
     )
 
-    log = runlog.RunLog()
+    log = runlog.RunLog() if args.apply else None
 
     def emit(line: str = "") -> None:
         print(line)
-        log.write(line)
+        if log is not None:
+            log.write(line)
 
-    emit(f"\n{verb} {destination} from {len(planned)} item(s):\n")
+    emit(f"\n{verb} {destination} from eligible items:\n")
 
     reclaimed = 0
     failures = 0
-    attempted_count = 0
-    for report in planned:
+    reclaimed_count = 0
+    completed: set[Path] = set()
+    for report in eligible:
         name = _item_name(report)
         root = _item_root(report)
-        if safedelete.editor_is_running(root):
-            emit(f"  SKIP {name}: an Unreal process has this open")
+        threshold = (report.policy.min_free_gb if isinstance(report, ProjectReport)
+                     else base.min_free_gb) * GB
+        device = None
+        if threshold and not args.ignore_pressure:
+            try:
+                device = root.stat().st_dev
+                if device not in projected:
+                    projected[device] = free_bytes(root)
+            except OSError as exc:
+                emit(f"  FAILED {name}: {exc}")
+                failures += 1
+                continue
+            if projected[device] >= threshold:
+                emit(f"  SKIP {name}: enough free space on its volume")
+                continue
+        descriptor = report.project.uproject if isinstance(report, ProjectReport) else None
+        if safedelete.editor_is_running(root, project_file=descriptor):
+            emit(f"  SKIP {name}: editor activity or lock could not be ruled out")
             continue
 
-        attempted_count += 1
+        before = reclaimed
         emit(f"  {name}  ({human(report.reclaimable_bytes)})")
         for size in report.sizes:
+            if size.path in completed:
+                continue
             rel = size.path.relative_to(root).as_posix()
             emit(f"      {human(size.bytes):>9}  {rel}")
             try:
-                safedelete.reclaim(
-                    size.path, dry_run=not args.apply, permanent=args.permanent
+                safedelete.reclaim_target(
+                    report, size, dry_run=not args.apply, permanent=args.permanent,
                 )
             except OSError as exc:
                 emit(f"      FAILED: {exc}")
                 failures += 1
                 continue
+            completed.add(size.path)
             reclaimed += size.bytes
+        if reclaimed > before:
+            reclaimed_count += 1
+        if device is not None:
+            projected[device] += reclaimed - before
 
     emit()
     if args.apply and args.permanent:
@@ -365,16 +366,17 @@ def cmd_clean(args: argparse.Namespace) -> int:
 
     if failures:
         emit(f"\n{failures} item(s) failed -- see above for the full list.")
-    log_path = log.close()
-    if not args.quiet:
-        print(f"\nFull log: {log_path}")
+    if log is not None:
+        log_path = log.close()
+        if not args.quiet:
+            print(f"\nFull log: {log_path}")
 
     if args.apply and reclaimed > 0:
         lifetime_total = stats_mod.record_reclaimed(reclaimed)
         if not args.quiet:
             print(f"Lifetime total on this machine: {human(lifetime_total)}.")
         if args.report_savings:
-            ok = share_mod.report_anonymously(reclaimed, attempted_count)
+            ok = share_mod.report_anonymously(reclaimed, reclaimed_count)
             if not args.quiet:
                 print(
                     "Reported to the public tally -- thanks!"
@@ -384,7 +386,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
         elif not args.quiet:
             print("Add --report-savings to also count this anonymously in the public tally.")
 
-    return 0
+    return int(bool(failures or errors))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -419,13 +421,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     report = sub.add_parser("report", help="inventory projects and reclaimable space")
     report.add_argument("--detail", action="store_true", help="break down by directory")
-    report.add_argument("--only", help="limit to projects matching this name or path")
+    report.add_argument("--only", help="limit to projects or engines matching this name or path")
     add_engine_flags(report)
     report.set_defaults(func=cmd_report)
 
     clean = sub.add_parser("clean", help="reclaim space (dry run unless --apply)")
     clean.add_argument("--apply", action="store_true", help="actually delete (to Trash)")
-    clean.add_argument("--only", help="limit to projects matching this name or path")
+    clean.add_argument("--only", help="limit to projects or engines matching this name or path")
     clean.add_argument(
         "--permanent",
         action="store_true",
@@ -450,11 +452,12 @@ def build_parser() -> argparse.ArgumentParser:
     roots = sub.add_parser(
         "roots", help="view or change which drives/folders discovery searches"
     )
-    roots.add_argument(
+    scope = roots.add_mutually_exclusive_group()
+    scope.add_argument(
         "--set", nargs="+", metavar="PATH",
         help="search only these paths from now on (persisted)",
     )
-    roots.add_argument(
+    scope.add_argument(
         "--all", action="store_true", help="search every drive again (the default)"
     )
     roots.set_defaults(func=cmd_roots)
@@ -462,8 +465,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    return args.func(args)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "only", None) is not None and not args.only.strip():
+        parser.error("--only requires a non-empty name or path")
+    try:
+        return args.func(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    except OSError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

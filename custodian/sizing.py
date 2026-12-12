@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,9 +27,10 @@ SCAN_WORKERS = 8
 
 @dataclass(frozen=True)
 class TargetSize:
-    target: policy_mod.Target
+    target: policy_mod.Target | policy_mod.EngineTarget
     path: Path
     bytes: int
+    identity: tuple[int, int] | None = None
 
 
 @dataclass
@@ -39,6 +41,7 @@ class ProjectReport:
     sizes: list[TargetSize] = field(default_factory=list)
     skipped: list[tuple[Path, str]] = field(default_factory=list)
     error: str | None = None
+    base_policy: policy_mod.Policy = policy_mod.DEFAULT_POLICY
 
     @property
     def reclaimable_bytes(self) -> int:
@@ -67,7 +70,20 @@ class EngineReport:
     @property
     def locked_bytes(self) -> int:
         """Space that exists but is not safe to reclaim on this engine kind."""
-        return sum(directory_size(p) for p, _ in self.skipped)
+        total = 0
+        for path, _ in self.skipped:
+            try:
+                policy_mod._assert_deletable(self.engine.root, path)
+            except (OSError, ValueError):
+                continue
+            total += directory_size(path)
+        return total
+
+
+def total_reclaimable(reports) -> int:
+    """Descriptors sharing one project folder also share its cache directories."""
+    sizes = {size.path: size.bytes for report in reports for size in report.sizes}
+    return sum(sizes.values())
 
 
 def scan_engine(
@@ -76,32 +92,52 @@ def scan_engine(
     resolution = policy_mod.resolve_engine_targets(
         engine.root, engine.installed_build, enabled_keys
     )
-    sizes = [
-        TargetSize(target=target, path=path, bytes=directory_size(path))
-        for target, path in resolution.targets
-    ]
-    sizes.sort(key=lambda s: s.bytes, reverse=True)
+    sizes = _measure_targets(resolution)
     return EngineReport(engine=engine, sizes=sizes, skipped=resolution.skipped)
 
 
 def directory_size(path: Path) -> int:
-    """Bytes on disk, counting each inode once and ignoring unreadable entries."""
+    """Logical file bytes, counting each inode once and never traversing links."""
     total = 0
     seen: set[tuple[int, int]] = set()
-    for dirpath, dirnames, filenames in os.walk(path, onerror=lambda _: None):
-        for name in filenames:
-            try:
-                st = os.lstat(os.path.join(dirpath, name))
-            except OSError:
+    pending = [path]
+    while pending:
+        directory = pending.pop()
+        try:
+            if policy_mod.is_link_like(directory.lstat()):
                 continue
-            # Hardlinked files would otherwise be counted once per link.
-            if st.st_nlink > 1:
-                key = (st.st_dev, st.st_ino)
-                if key in seen:
-                    continue
-                seen.add(key)
-            total += st.st_size
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if policy_mod.is_link_like(st):
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        pending.append(Path(entry.path))
+                    elif stat.S_ISREG(st.st_mode):
+                        if st.st_nlink > 1:
+                            key = (st.st_dev, st.st_ino)
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                        total += st.st_size
+        except OSError:
+            continue
     return total
+
+
+def _measure_targets(resolution: policy_mod.Resolution) -> list[TargetSize]:
+    sizes = []
+    for target, path in resolution.targets:
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            resolution.skipped.append((path, str(exc)))
+            continue
+        sizes.append(TargetSize(target, path, directory_size(path), (st.st_dev, st.st_ino)))
+    return sorted(sizes, key=lambda size: size.bytes, reverse=True)
 
 
 def free_bytes(path: Path) -> int:
@@ -123,25 +159,33 @@ def scan_project(
         fresh = freshness_mod.Freshness(None, None)
         return ProjectReport(project, policy, fresh, error=str(exc))
 
-    fresh = freshness_mod.measure(project.root)
-    resolution = policy_mod.resolve_targets(
-        project.root, policy, project.is_cpp, fresh.age_days
-    )
+    try:
+        fresh = freshness_mod.measure(project.root)
+        resolution = policy_mod.resolve_targets(
+            project.root, policy, project.is_cpp, fresh.age_days
+        )
+    except OSError as exc:
+        return ProjectReport(project, policy, freshness_mod.Freshness(None, None), error=str(exc))
 
-    sizes = [
-        TargetSize(target=target, path=path, bytes=directory_size(path))
-        for target, path in resolution.targets
-    ]
-    sizes.sort(key=lambda s: s.bytes, reverse=True)
+    sizes = _measure_targets(resolution)
     return ProjectReport(
-        project, policy, fresh, sizes=sizes, skipped=resolution.skipped
+        project, policy, fresh, sizes=sizes, skipped=resolution.skipped, base_policy=base_policy
     )
 
 
 def human(num_bytes: int) -> str:
-    value = float(num_bytes)
+    magnitude = abs(num_bytes)
+    divisor = 1
     for unit in ("B", "K", "M", "G", "T"):
-        if abs(value) < 1024.0 or unit == "T":
-            return f"{value:,.0f}{unit}" if unit in ("B", "K") else f"{value:,.1f}{unit}"
-        value /= 1024.0
-    return f"{value:.1f}T"
+        if magnitude < divisor * 1024 or unit == "T":
+            break
+        divisor *= 1024
+    scale = 1 if unit in ("B", "K") else 10
+    value, remainder = divmod(magnitude * scale, divisor)
+    # Round ties to even, as in the original numeric format.
+    if remainder * 2 > divisor or (remainder * 2 == divisor and value % 2):
+        value += 1
+    sign = "-" if num_bytes < 0 else ""
+    if scale == 1:
+        return f"{sign}{value:,}{unit}"
+    return f"{sign}{value // 10:,}.{value % 10}{unit}"

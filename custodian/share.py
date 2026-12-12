@@ -15,6 +15,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .stats import nonnegative_count
+
 REPORT_URL = "https://www.alexcoulombepresents.com/api/unreal-custodian/space-saved"
 REPO_URL = "https://github.com/ibrews/unreal-custodian"
 LATEST_RELEASE_API_URL = "https://api.github.com/repos/ibrews/unreal-custodian/releases/latest"
@@ -54,11 +56,13 @@ def fetch_public_totals(timeout: float = 5.0) -> dict | None:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, TimeoutError, ValueError):
         return None
-    total_bytes = data.get("totalBytes")
-    total_reports = data.get("totalReports")
-    if not isinstance(total_bytes, (int, float)) or not isinstance(total_reports, (int, float)):
+    if not isinstance(data, dict):
         return None
-    return {"total_bytes": int(total_bytes), "total_reports": int(total_reports)}
+    total_bytes = nonnegative_count(data.get("totalBytes"))
+    total_reports = nonnegative_count(data.get("totalReports"))
+    if total_bytes is None or total_reports is None:
+        return None
+    return {"total_bytes": total_bytes, "total_reports": total_reports}
 
 
 def _parse_version(v: str) -> tuple[int, ...]:
@@ -99,6 +103,8 @@ def fetch_latest_release(timeout: float = 5.0) -> dict | None:
                 return None
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return None
+    if not isinstance(data, dict):
         return None
     tag = data.get("tag_name")
     url = data.get("html_url")

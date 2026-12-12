@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import os
+import stat
+import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -77,9 +79,9 @@ TARGETS: tuple[Target, ...] = (
     Target(
         key="build",
         relpath="Build",
-        description="Platform staging and build receipts",
-        default_on=True,
-        rebuild_cost="regenerated on next package",
+        description="Project build resources and platform files",
+        default_on=False,
+        rebuild_cost="may contain authored icons, packaging scripts and signing keys",
     ),
     Target(
         key="ddc",
@@ -234,11 +236,26 @@ class Policy:
     targets: frozenset[str] = frozenset(t.key for t in TARGETS if t.default_on)
 
     def with_overrides(self, data: dict) -> "Policy":
+        if not isinstance(data, dict):
+            raise ValueError(f"{CONFIG_FILENAME} must contain a JSON object")
         fields = {}
         for name in ("enabled", "min_age_days", "min_free_gb", "keep_binaries_for_cpp"):
             if name in data:
-                fields[name] = data[name]
+                value = data[name]
+                if name in ("enabled", "keep_binaries_for_cpp"):
+                    valid = isinstance(value, bool)
+                elif name == "min_age_days":
+                    valid = type(value) is int and value >= 0
+                else:
+                    valid = type(value) in (float, int) and 0 <= value < float("inf")
+                if not valid:
+                    raise ValueError(f"invalid {name} in {CONFIG_FILENAME}")
+                fields[name] = value
         if "targets" in data:
+            if not isinstance(data["targets"], list) or not all(
+                isinstance(key, str) for key in data["targets"]
+            ):
+                raise ValueError(f"targets in {CONFIG_FILENAME} must be a list of names")
             unknown = set(data["targets"]) - set(TARGETS_BY_KEY)
             if unknown:
                 raise ValueError(f"unknown target(s) in {CONFIG_FILENAME}: {sorted(unknown)}")
@@ -267,7 +284,7 @@ def resolve_engine_targets(
         if target is None:
             continue
         candidate = engine_root / target.relpath
-        if not candidate.is_dir():
+        if not _candidate_directory(engine_root, candidate, resolution):
             continue
         if target.source_builds_only and installed_build:
             resolution.skipped.append(
@@ -285,46 +302,100 @@ def resolve_engine_targets(
 def load_policy(project_root: Path, base: Policy = DEFAULT_POLICY) -> Policy:
     """Layer a project's `.ueclean.json` over the global defaults."""
     config = project_root / CONFIG_FILENAME
-    if not config.is_file():
-        return base
     try:
         data = json.loads(config.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        if os.path.lexists(config):
+            raise ValueError(f"unreadable policy link: {config}") from exc
+        return base
     except (OSError, ValueError) as exc:
         raise ValueError(f"could not read {config}: {exc}") from exc
     return base.with_overrides(data)
+
+
+def set_enabled(project_root: Path, enabled: bool) -> None:
+    """Change only the opt-out field, preserving the project's other settings."""
+    config = project_root / CONFIG_FILENAME
+    try:
+        metadata = config.lstat()
+        if is_link_like(metadata):
+            raise ValueError(f"refusing to edit linked configuration: {config}")
+        data = json.loads(config.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        metadata = None
+        data = {}
+    DEFAULT_POLICY.with_overrides(data)
+    if enabled:
+        data.pop("enabled", None)
+    else:
+        data["enabled"] = False
+    if not data:
+        config.unlink(missing_ok=True)
+        return
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=project_root, delete=False)
+    pending = Path(tmp.name)
+    try:
+        with tmp:
+            tmp.write(json.dumps(data, indent=2) + "\n")
+        if metadata is not None:
+            pending.chmod(stat.S_IMODE(metadata.st_mode))
+        pending.replace(config)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 @dataclass
 class Resolution:
     """The outcome of applying a policy to one project."""
 
-    targets: list[tuple[Target, Path]] = field(default_factory=list)
+    targets: list[tuple[Target | EngineTarget, Path]] = field(default_factory=list)
     # Paths a safety rule declined to touch, with the reason. These are normal
     # -- a refusal is the guard doing its job -- so they are reported, not raised.
     skipped: list[tuple[Path, str]] = field(default_factory=list)
 
 
 def _assert_deletable(project_root: Path, path: Path) -> None:
-    """Refuse to hand back anything on the never-delete list.
+    """Check each directory without following symlinks or Windows reparse points."""
+    rel = path.relative_to(project_root)
+    if ".." in rel.parts or rel.as_posix() in NEVER_DELETE or not rel.parts:
+        raise ValueError(f"protected path: {rel}")
+    if rel.parts[0].casefold() in {"content", "source", "config"}:
+        raise ValueError(f"protected path: {rel}")
+    if "savegames" in (part.casefold() for part in rel.parts):
+        raise ValueError(f"save data: {rel}")
+    current = project_root
+    for part in (".", *rel.parts):
+        current = current / part
+        metadata = current.lstat()
+        if is_link_like(metadata):
+            raise ValueError(f"symlink or reparse point: {current.name}")
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise NotADirectoryError(str(current))
+    if path.name.casefold() == "deriveddatacache":
+        # Zen uses <data path>/.lock, including <local DDC>/Zen/.lock.
+        for marker in (path / ".lock", path / "Zen" / ".lock"):
+            try:
+                marker.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            raise ValueError(f"cache has a Zen lock: {marker.name}")
 
-    Resolves symlinks on both sides before comparing. A plugin directory that
-    is a symlink into a *different* checkout is common in Unreal projects, and
-    deleting through it would reclaim space from a repository the user never
-    named.
-    """
+
+def is_link_like(metadata: os.stat_result) -> bool:
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _candidate_directory(root: Path, path: Path, resolution: Resolution) -> bool:
     try:
-        rel = path.resolve().relative_to(project_root.resolve())
-    except ValueError as exc:
-        # The full destination goes in --detail; keeping it out of the summary
-        # note stops one symlinked plugin from blowing out the table width.
-        raise ValueError("symlink resolves outside the project") from exc
-
-    rel_posix = rel.as_posix()
-    if rel_posix in NEVER_DELETE or rel_posix == ".":
-        raise ValueError(f"protected path: {rel_posix}")
-    # Guard the SaveGames tree at any depth.
-    if "SaveGames" in rel.parts:
-        raise ValueError(f"save data: {rel_posix}")
+        _assert_deletable(root, path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (ValueError, OSError) as exc:
+        resolution.skipped.append((path, str(exc)))
+        return False
+    return True
 
 
 def _not_writable_reason(path: Path) -> str | None:
@@ -345,25 +416,8 @@ def _not_writable_reason(path: Path) -> str | None:
 
 
 def _is_writable(directory: Path) -> bool:
-    """Can this process actually create and remove entries in `directory`?
-
-    On POSIX `os.access` answers this correctly. On Windows it does not -- it
-    reports success for any directory without the read-only attribute set,
-    ignoring ACLs entirely -- so the only reliable answer there is to try.
-    """
-    if os.name != "nt":
-        return os.access(directory, os.W_OK | os.X_OK)
-
-    probe = directory / ".custodian-write-probe"
-    try:
-        probe.touch(exist_ok=False)
-    except OSError:
-        return False
-    try:
-        probe.unlink()
-    except OSError:
-        pass
-    return True
+    """Read-only preflight. The actual operation is authoritative for Windows ACLs."""
+    return os.access(directory, os.W_OK | os.X_OK)
 
 
 def _owner_hint(directory: Path) -> str:
@@ -388,12 +442,7 @@ def resolve_targets(
     resolution = Resolution()
 
     def consider(target: Target, candidate: Path) -> None:
-        if not candidate.is_dir():
-            return
-        try:
-            _assert_deletable(project_root, candidate)
-        except ValueError as exc:
-            resolution.skipped.append((candidate, str(exc)))
+        if not _candidate_directory(project_root, candidate, resolution):
             return
         unwritable = _not_writable_reason(candidate)
         if unwritable:
@@ -411,7 +460,18 @@ def resolve_targets(
 
         if "*" in target.relpath:
             head, _, tail = target.relpath.partition("/*/")
-            for child in sorted((project_root / head).glob("*")):
+            parent = project_root / head
+            try:
+                if is_link_like(parent.lstat()):
+                    resolution.skipped.append((parent, "symlink or reparse point"))
+                    continue
+                children = sorted(parent.iterdir())
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as exc:
+                resolution.skipped.append((parent, str(exc)))
+                continue
+            for child in children:
                 consider(target, child / tail)
         else:
             consider(target, project_root / target.relpath)
