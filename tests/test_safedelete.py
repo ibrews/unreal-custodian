@@ -12,6 +12,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from custodian import safedelete  # noqa: E402
@@ -46,6 +48,38 @@ def test_unreadable_process_list_blocks(tmp_path: Path) -> None:
     project = tmp_path / "MyProject"
     project.mkdir()
     assert safedelete.editor_is_running(project, processes=None) is True
+
+
+def test_windows_process_probe_does_not_open_a_console(monkeypatch) -> None:
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        return safedelete.subprocess.CompletedProcess(command, 0, stdout="python.exe|python tool.py")
+
+    monkeypatch.setattr(safedelete.os, "name", "nt")
+    monkeypatch.setattr(safedelete.subprocess, "run", fake_run)
+
+    assert safedelete._editor_processes() == []
+    assert calls[0][0][0] == "powershell"
+    assert calls[0][1]["encoding"] == "utf-8"
+    assert calls[0][1]["timeout"] == 30
+    assert calls[0][1]["creationflags"] == safedelete._CREATE_NO_WINDOW
+
+
+@pytest.mark.parametrize("returncode, stdout", [(1, "python.exe|python tool.py"), (0, "")])
+def test_windows_process_probe_failure_still_blocks_cleanup(
+    tmp_path: Path, monkeypatch, returncode, stdout
+) -> None:
+    def failed_run(command, **kwargs):
+        return safedelete.subprocess.CompletedProcess(command, returncode, stdout=stdout)
+
+    monkeypatch.setattr(safedelete.os, "name", "nt")
+    monkeypatch.setattr(safedelete.subprocess, "run", failed_run)
+
+    processes = safedelete._editor_processes()
+    assert processes is None
+    assert safedelete.editor_is_running(tmp_path, processes=processes) is True
 
 
 def test_helper_processes_are_not_editors() -> None:
