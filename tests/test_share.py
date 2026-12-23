@@ -231,3 +231,10 @@ def test_fetch_latest_release_never_raises_past_its_boundary(monkeypatch) -> Non
 
     monkeypatch.setattr("urllib.request.urlopen", raise_it)
     assert share.fetch_latest_release() is None  # must not raise
+
+
+@pytest.mark.parametrize("body", [b'[]', b'null', b'{"totalBytes":1e999,"totalReports":2}'])
+def test_unexpected_json_responses_degrade_without_raising(body, monkeypatch):
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: _FakeGetResponse(200, body))
+    assert share.fetch_public_totals() is None
+    assert share.fetch_latest_release() is None

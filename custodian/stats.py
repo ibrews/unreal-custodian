@@ -37,9 +37,17 @@ def _save_data(data: dict) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def nonnegative_count(value: object) -> int | None:
+    """Accept JSON counts, including whole-valued floats from older data."""
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, float) and value.is_integer() and value >= 0:
+        return int(value)
+    return None
+
+
 def load_total_reclaimed() -> int:
-    value = _load_data().get("total_bytes_reclaimed", 0)
-    return int(value) if isinstance(value, (int, float)) else 0
+    return nonnegative_count(_load_data().get("total_bytes_reclaimed")) or 0
 
 
 def record_reclaimed(bytes_reclaimed: int) -> int:
@@ -56,7 +64,7 @@ def record_reclaimed(bytes_reclaimed: int) -> int:
     if bytes_reclaimed <= 0:
         return load_total_reclaimed()
     data = _load_data()
-    total = int(data.get("total_bytes_reclaimed", 0) or 0) + bytes_reclaimed
+    total = (nonnegative_count(data.get("total_bytes_reclaimed")) or 0) + bytes_reclaimed
     data["total_bytes_reclaimed"] = total
     _save_data(data)
     return total
@@ -72,11 +80,11 @@ def load_cached_public_stats() -> dict | None:
     cached = _load_data().get("cached_public_stats")
     if not isinstance(cached, dict):
         return None
-    total_bytes = cached.get("total_bytes")
-    total_reports = cached.get("total_reports")
-    if not isinstance(total_bytes, (int, float)) or not isinstance(total_reports, (int, float)):
+    total_bytes = nonnegative_count(cached.get("total_bytes"))
+    total_reports = nonnegative_count(cached.get("total_reports"))
+    if total_bytes is None or total_reports is None:
         return None
-    return {"total_bytes": int(total_bytes), "total_reports": int(total_reports)}
+    return {"total_bytes": total_bytes, "total_reports": total_reports}
 
 
 def save_cached_public_stats(total_bytes: int, total_reports: int) -> None:

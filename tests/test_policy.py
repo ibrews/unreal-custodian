@@ -203,3 +203,23 @@ def test_owner_hint_is_optional(project: Path, monkeypatch) -> None:
     """No getuid() (Windows) must degrade to no hint, never an AttributeError."""
     monkeypatch.delattr(policy_mod.os, "getuid", raising=False)
     assert policy_mod._owner_hint(project) == ""
+
+
+def test_opt_out_toggle_preserves_all_other_project_configuration(project):
+    config = project / policy_mod.CONFIG_FILENAME
+    original = {"min_age_days": 180, "targets": ["logs"], "team_note": "keep me"}
+    config.write_text(json.dumps(original))
+    policy_mod.set_enabled(project, False)
+    assert json.loads(config.read_text()) == {**original, "enabled": False}
+    policy_mod.set_enabled(project, True)
+    assert json.loads(config.read_text()) == original
+    assert policy_mod.load_policy(project).targets == {"logs"}
+
+
+def test_opt_out_does_not_overwrite_linked_configuration(project, tmp_path):
+    external = tmp_path / "original.json"
+    external.write_text("{}")
+    (project / policy_mod.CONFIG_FILENAME).symlink_to(external)
+    with pytest.raises(ValueError, match="linked configuration"):
+        policy_mod.set_enabled(project, False)
+    assert external.read_text() == "{}"

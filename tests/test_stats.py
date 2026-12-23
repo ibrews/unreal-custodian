@@ -100,3 +100,13 @@ def test_caching_public_stats_does_not_clobber_the_local_total(tmp_path: Path, m
     stats.record_reclaimed(500)
     stats.save_cached_public_stats(999, 7)
     assert stats.load_total_reclaimed() == 500
+
+
+@pytest.mark.parametrize("raw", ["1e999", "-1", "true", '"broken"'])
+def test_invalid_saved_count_does_not_break_next_clean(raw, tmp_path, monkeypatch):
+    path = tmp_path / "stats.json"
+    monkeypatch.setattr(stats, "stats_path", lambda: path)
+    path.write_text('{"total_bytes_reclaimed":' + raw + '}')
+    assert stats.load_total_reclaimed() == 0
+    assert stats.record_reclaimed(7) == 7
+    assert stats.load_total_reclaimed() == 7

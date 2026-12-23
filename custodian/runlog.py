@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 def log_dir() -> Path:
@@ -31,7 +32,9 @@ class RunLog:
 
     def __init__(self) -> None:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        self.path = log_dir() / f"clean-{stamp}.log"
+        with NamedTemporaryFile(dir=log_dir(), prefix=f"clean-{stamp}-", suffix=".log",
+                                delete=False) as stream:
+            self.path = Path(stream.name)
         self._lines: list[str] = [f"Unreal Custodian clean run -- {stamp}"]
 
     def write(self, line: str = "") -> None:

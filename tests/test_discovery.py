@@ -307,7 +307,7 @@ def test_persisted_settings_scope_both_projects_and_engines(tmp_path: Path, monk
     monkeypatch.setattr(
         settings_mod,
         "load_settings",
-        lambda: settings_mod.Settings().with_included_roots(["/allowed/one", "/allowed/two"]),
+        lambda **kwargs: settings_mod.Settings().with_included_roots(["/allowed/one", "/allowed/two"]),
     )
 
     seen = {}
@@ -336,7 +336,7 @@ def test_env_var_still_wins_over_persisted_settings(tmp_path: Path, monkeypatch)
     monkeypatch.setattr(
         settings_mod,
         "load_settings",
-        lambda: settings_mod.Settings().with_included_roots(["/allowed/one", "/allowed/two"]),
+        lambda **kwargs: settings_mod.Settings().with_included_roots(["/allowed/one", "/allowed/two"]),
     )
 
     seen = {}
@@ -470,7 +470,7 @@ def test_multi_root_walk_fallback_covers_every_configured_root(
     monkeypatch.setattr(
         settings_mod,
         "load_settings",
-        lambda: settings_mod.Settings().with_included_roots([str(root_a), str(root_b)]),
+        lambda **kwargs: settings_mod.Settings().with_included_roots([str(root_a), str(root_b)]),
     )
     monkeypatch.setattr(discovery, "_index_search", lambda pattern, **kwargs: None)
     monkeypatch.setattr(discovery, "_launcher_manifests", lambda: [])
@@ -486,3 +486,53 @@ def test_multi_root_walk_fallback_covers_every_configured_root(
     projects = discovery.find_projects(roots=[], engine_installs=[])
     assert set(seen_roots) == {root_a, root_b}
     assert {p.name for p in projects} == {"ProjA", "ProjB"}
+
+
+def test_index_rejects_wrong_suffix_generated_descriptors_and_descriptor_links(tmp_path, monkeypatch):
+    paths = []
+    for rel in ("Bon été/Jeu.UPROJECT", "Bon été/Saved/StagedBuilds/Mac/Jeu.uproject",
+                "Bon été/Intermediate/Windows/Jeu.uproject", "not-a-project.json"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+        paths.append(path)
+    linked = tmp_path / "Linked.uproject"
+    linked.symlink_to(paths[0])
+    monkeypatch.setattr(discovery, "_index_search", lambda *a, **kw: [*paths, linked])
+    monkeypatch.setenv("CUSTODIAN_PROJECT_SCAN_ROOT", str(tmp_path))
+    assert [p.uproject for p in discovery.find_projects(engine_installs=[])] == [paths[0].resolve()]
+
+
+def test_walk_honors_depth_boundary_and_prunes_case_variants(tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery, "_MAX_WALK_DEPTH", 1)
+    for rel in ("One/Bon Été.UPROJECT", "One/Two/TooDeep.uproject", "sAvEd/Decoy.uproject"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    assert discovery._walk_search([tmp_path], ".uproject") == [tmp_path / "One/Bon Été.UPROJECT"]
+
+
+def test_engine_restriction_cannot_promote_build_subdirectory_to_install_root(tmp_path, monkeypatch):
+    engine = make_engine(tmp_path / "UE 5", 5, 6)
+    build = engine / "Engine/Build"
+    monkeypatch.setenv("CUSTODIAN_ENGINE_SCAN_ROOT", str(build))
+    monkeypatch.setattr(discovery, "_index_search", lambda *a, **kw: [build / "Build.version"])
+    assert discovery.find_engine_installs() == []
+
+
+def test_malformed_json_shapes_do_not_abort_discovery(tmp_path, monkeypatch):
+    manifest = tmp_path / "LauncherInstalled.dat"
+    valid = make_engine(tmp_path / "Engine With Spaces", 5, 8)
+    invalid = make_engine(tmp_path / "Bad", 5, 8)
+    (invalid / "Engine/Build/Build.version").write_text("null")
+    monkeypatch.setattr(discovery, "_launcher_manifests", lambda: [manifest])
+    for payload in (None, [], {"InstallationList": None}):
+        manifest.write_text(json.dumps(payload))
+        assert discovery._launcher_engine_roots() == []
+    manifest.write_text(json.dumps({"InstallationList": [None, {"InstallLocation": 4},
+                                                        {"InstallLocation": str(valid)}]}))
+    assert discovery._launcher_engine_roots() == [valid]
+    assert discovery._engine_from_root(invalid) is None
+    descriptor = tmp_path / "Malformed.uproject"
+    descriptor.write_text("[]")
+    assert discovery._engine_association(descriptor) == "unknown"

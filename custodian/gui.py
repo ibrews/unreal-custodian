@@ -20,7 +20,6 @@ checkbox, because reclaiming them costs a multi-hour engine rebuild.
 
 from __future__ import annotations
 
-import json
 import os
 import queue
 import random
@@ -41,7 +40,7 @@ from . import settings as settings_mod
 from . import share as share_mod
 from . import stats as stats_mod
 from .discovery import EVERYTHING_DOWNLOAD_URL, find_engine_installs, find_projects, index_available
-from .sizing import SCAN_WORKERS, EngineReport, ProjectReport, free_bytes, human, scan_engine, scan_project
+from .sizing import SCAN_WORKERS, EngineReport, ProjectReport, free_bytes, human, scan_engine, scan_project, total_reclaimable
 
 
 def _display_name(report) -> str:
@@ -745,9 +744,9 @@ class CustodianApp:
         return "eligible" if report.age_eligible else "caution"
 
     def _refresh_summary(self) -> None:
-        proj_total = sum(r.reclaimable_bytes for r in self.reports.values())
-        eng_total = sum(r.reclaimable_bytes for r in self.engine_reports.values())
-        selected_bytes = sum(r.reclaimable_bytes for r in self._eligible_selection())
+        proj_total = total_reclaimable(self.reports.values())
+        eng_total = total_reclaimable(self.engine_reports.values())
+        selected_bytes = total_reclaimable(self._eligible_selection())
 
         self.summary.set(
             f"{human(selected_bytes)} selected to reclaim  ·  "
@@ -862,23 +861,12 @@ class CustodianApp:
         The config sits next to the .uproject, so projects sharing a directory
         share one policy -- toggling either toggles both.
         """
-        for report in self._selected_projects():
-            config = report.project.root / policy_mod.CONFIG_FILENAME
-            currently_off = not report.policy.enabled
-            try:
-                if currently_off:
-                    config.unlink(missing_ok=True)
-                else:
-                    config.write_text(
-                        json.dumps({"enabled": False}, indent=2) + "\n", encoding="utf-8"
-                    )
-            except OSError as exc:
-                messagebox.showerror("Could not write", str(exc))
-                return
-            key = str(report.project.uproject)
-            self.reports[key] = updated = scan_project(report.project)
-            self.tree.item(key, values=self._row(updated), tags=(self._tag(updated),))
-        self._refresh_summary()
+        try:
+            for report in self._selected_projects():
+                policy_mod.set_enabled(report.project.root, not report.policy.enabled)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Could not change cleanup policy", str(exc))
+        self.rescan()
 
     def _refresh_targets_summary(self) -> None:
         n = sum(1 for v in self.target_vars.values() if v.get())
@@ -1168,7 +1156,7 @@ class CustodianApp:
             )
             return
 
-        total = sum(r.reclaimable_bytes for r in chosen)
+        total = total_reclaimable(chosen)
         where = "deleted permanently" if self.permanent.get() else "moved to the Trash"
         names = [(_display_name(r), r) for r in chosen]
         lines = "\n".join(f"  {name} — {human(r.reclaimable_bytes)}" for name, r in names[:12])
@@ -1252,7 +1240,11 @@ class CustodianApp:
     def _clean_worker(self, chosen: list, permanent: bool) -> None:
         """Runs off the main thread; progress and the final result go through
         the same results queue the scan worker already uses."""
-        log = runlog.RunLog()
+        try:
+            log = runlog.RunLog()
+        except OSError as exc:
+            self.results.put(("clean_done", (0, [f"Could not create run log: {exc}"], [], None, [])))
+            return
         reclaimed, failures, skipped = 0, [], []
         # (tree_attr, iid) for every row actually attempted (not skipped) --
         # the row-destruction flourish plays on exactly these before the
@@ -1261,6 +1253,7 @@ class CustodianApp:
         # changed that row, so it still gets the flourish; the completion
         # dialog is where the precise failure detail lives.
         attempted: list[tuple[str, str]] = []
+        completed: set[Path] = set()
         try:
             for report in chosen:
                 if self.cancel_requested.is_set():
@@ -1270,20 +1263,26 @@ class CustodianApp:
                 is_project = isinstance(report, ProjectReport)
                 guard_root = report.project.root if is_project else report.engine.root
                 label = _display_name(report)
-                if safedelete.editor_is_running(guard_root):
+                descriptor = report.project.uproject if is_project else None
+                if safedelete.editor_is_running(guard_root, project_file=descriptor):
                     skipped.append(label)
-                    log.write(f"SKIP {label}: an Unreal process has this open")
+                    log.write(f"SKIP {label}: editor activity or lock could not be ruled out")
                     continue
 
                 key = str(report.project.uproject) if is_project else str(report.engine.root)
                 attempted.append(("tree" if is_project else "engines", key))
 
                 for size in report.sizes:
+                    if size.path in completed:
+                        continue
                     if self.cancel_requested.is_set():
                         break
                     self.results.put(("clean_progress", (label, size.path.name, size.bytes)))
                     try:
-                        safedelete.reclaim(size.path, dry_run=False, permanent=permanent)
+                        safedelete.reclaim_target(
+                            report, size, dry_run=False, permanent=permanent,
+                        )
+                        completed.add(size.path)
                         reclaimed += size.bytes
                         log.write(f"  OK    {label}: {size.path} ({human(size.bytes)})")
                     except OSError as exc:
@@ -1291,7 +1290,11 @@ class CustodianApp:
                         log.write(f"  FAILED {label}: {size.path}: {exc}")
         finally:
             log.write(f"\nReclaimed {human(reclaimed)}. {len(failures)} failure(s).")
-            log_path = log.close()
+            try:
+                log_path = log.close()
+            except OSError as exc:
+                log_path = None
+                failures.append(f"Could not write run log: {exc}")
             self.results.put(("clean_done", (reclaimed, failures, skipped, log_path, attempted)))
 
     def _on_clean_progress(self, label: str, item_name: str, item_bytes: int) -> None:
@@ -1308,8 +1311,12 @@ class CustodianApp:
         self.progress_dialog.destroy()
         self.clean_button.configure(state=tk.NORMAL)
 
-        lifetime_total = stats_mod.record_reclaimed(reclaimed)
-        self._update_banner_text()
+        try:
+            lifetime_total = stats_mod.record_reclaimed(reclaimed)
+            self._update_banner_text()
+        except (OSError, ValueError, OverflowError) as exc:
+            lifetime_total = 0
+            failures.append(f"Could not update the lifetime total: {exc}")
 
         # Destruction flourish plays on the visible table first -- behind a
         # modal completion dialog it would just be invisible until closed --
@@ -1402,7 +1409,7 @@ class CustodianApp:
 
         detail = ""
         if skipped:
-            detail += "Skipped (Unreal is open there): " + ", ".join(skipped)
+            detail += "Skipped (editor activity or lock): " + ", ".join(skipped)
         if failures:
             if detail:
                 detail += "\n\n"
@@ -1411,9 +1418,10 @@ class CustodianApp:
             ttk.Label(dialog, text=detail, wraplength=400, justify=tk.LEFT).pack(
                 padx=20, pady=(8, 0), anchor=tk.W
             )
-        ttk.Label(dialog, text=f"Full log: {log_path}", foreground="#8a8a8a").pack(
-            padx=20, pady=(8, 0), anchor=tk.W
-        )
+        if log_path is not None:
+            ttk.Label(dialog, text=f"Full log: {log_path}", foreground="#8a8a8a").pack(
+                padx=20, pady=(8, 0), anchor=tk.W
+            )
 
         if reclaimed > 0:
             ttk.Separator(dialog, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=20, pady=(14, 10))

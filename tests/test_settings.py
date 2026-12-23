@@ -86,3 +86,13 @@ def test_with_everything_notice_hidden_does_not_touch_scan_roots() -> None:
     s = settings_mod.Settings().with_included_roots(["D:/Games"]).with_everything_notice_hidden()
     assert s.hide_everything_notice is True
     assert s.resolved_roots() == [Path("D:/Games")]
+
+
+def test_malformed_scope_cannot_widen_cleanup(tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(settings_mod, "settings_path", lambda: path)
+    for payload in ('{broken', '[]', '{"scan_all_drives": "false"}',
+                    '{"scan_all_drives": false, "included_roots": "/projects"}'):
+        path.write_text(payload)
+        with pytest.raises(ValueError):
+            settings_mod.load_settings(strict=True)
